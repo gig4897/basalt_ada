@@ -172,7 +172,15 @@ void ExpertTier::begin_token(int n_tokens) {
         for (uint16_t& u : looks_) u >>= 1;
     token_ += (uint64_t) n_tokens;
     claims_ = 0;
-    claim_cap_ = s_.claims_per_row > 0 ? s_.claims_per_row * std::max(n_tokens, 1) : (int) kMaxPending;
+    claim_cap_ = (adaptive_tier_ || s_.claims_per_row <= 0) ? (int) kMaxPending : s_.claims_per_row * std::max(n_tokens, 1);
+    if (adaptive_tier_) {
+        if (step_unique_sum_ > 0) {
+            avg_inc_ = 0.8f * avg_inc_ + 0.2f * ((float) step_rows_sum_ / (float) std::max<int64_t>(1, step_unique_sum_));
+            step_rows_sum_ = 0; step_unique_sum_ = 0;
+        }
+        for (float& f : freq_) f *= 0.97f;
+        std::fill(promo_eval_step_.begin(), promo_eval_step_.end(), (uint8_t) 0);
+    }
     window_tokens_.store(std::max(n_tokens, 1), std::memory_order_relaxed);
 }
 
@@ -185,7 +193,7 @@ void ExpertTier::forget_use() {
     std::fill(ema_obs_.begin(), ema_obs_.end(), 0u);
 }
 
-bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
+bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err, const int* counts) {
     drain_direct_pending();
     if (k < 0 || k > kMaxK || (!logical_res_.empty() && k > kStageSlots + overflow_slots_)) {
         err = s_.name + ": lookup exceeds the reserved routing window";
@@ -197,7 +205,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
     lk.k = k;
     if (reads_.is_open() && !direct_vram_ssd_ && !visit_reads_ && !read_misses(layer, ids, k, lk.reading, err)) return false;
     if (direct_vram_ssd_ || visit_reads_) std::fill(lk.reading, lk.reading + k, false);
-    int n_main_hits = 0, n_peer_hits = 0;
+    int n_main_hits = 0, n_peer_hits = 0, n_unique = 0, tot_rows = 0;
     for (int i = 0; i < k; ++i) {
         const int e = ids[i];
         lk.experts[i] = e;
@@ -217,6 +225,11 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         map_.note(layer, e);
         if (!profile_looks_.empty()) ++profile_looks_[idx];
         if (!looks_.empty()) core::policy::count_look(looks_[idx]);
+        if (adaptive_tier_) {
+            const int rc = counts ? std::max(1, counts[i]) : 1;
+            freq_[idx] += static_cast<float>(rc);
+            tot_rows += rc; ++n_unique;
+        }
         const int32_t s = res_[idx];
         lk.peer[i] = nullptr;
         if (s >= 0) {
@@ -240,6 +253,10 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             last_miss_[idx] = token_ + 1;
             ++cpu_;
         }
+    }
+    if (adaptive_tier_ && n_unique > 0) {
+        hit_ema_ = 0.9f * hit_ema_ + 0.1f * ((float) n_main_hits / (float) n_unique);
+        step_rows_sum_ += tot_rows; step_unique_sum_ += n_unique;
     }
     if (!ema_main_.empty()) {
         const uint32_t obs = ++ema_obs_[(size_t) layer];
@@ -518,10 +535,12 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         int32_t s = (size_t) layer < vacant_ram_.size() ? take(vacant_ram_[(size_t) layer]) : -1;
         if (s < 0 && free.size() > 1) s = take(free);
         if (s >= 0) return s;
-        const int v = looks
-            ? core::policy::pick_fitting_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, ids, k,
-                                                       tick_, recent_span, need, cap_of)
-            : core::policy::pick_fitting_victim(&ram_idx_[base], &used[base], n_expert_, ids, k, need, cap_of);
+        const int v = adaptive_tier_
+            ? core::policy::pick_fitting_victim_by_freq(&ram_idx_[base], &used[base], &freq_[base], n_expert_, ids, k, need, cap_of)
+            : (looks
+                ? core::policy::pick_fitting_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, ids, k,
+                                                           tick_, recent_span, need, cap_of)
+                : core::policy::pick_fitting_victim(&ram_idx_[base], &used[base], n_expert_, ids, k, need, cap_of));
         return v >= 0 ? std::exchange(ram_idx_[base + v], -1) : take(free);
     };
     read_layer_ = layer;
@@ -546,9 +565,11 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             slot = vacant_ram_[(size_t) layer].back();
             vacant_ram_[(size_t) layer].pop_back();
         } else {
-            const int v = looks
-                ? core::policy::pick_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, ids, k, tick_, recent_span)
-                : core::policy::pick_victim(&ram_idx_[base], &used[base], n_expert_, ids, k);
+            const int v = adaptive_tier_
+                ? core::policy::pick_victim_by_freq(&ram_idx_[base], &used[base], &freq_[base], n_expert_, ids, k)
+                : (looks
+                    ? core::policy::pick_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, ids, k, tick_, recent_span)
+                    : core::policy::pick_victim(&ram_idx_[base], &used[base], n_expert_, ids, k));
             if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
             slot = ram_idx_[base + v];
             ram_idx_[base + v] = -1;
