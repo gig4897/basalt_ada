@@ -172,7 +172,8 @@ void ExpertTier::begin_token(int n_tokens) {
         for (uint16_t& u : looks_) u >>= 1;
     token_ += (uint64_t) n_tokens;
     claims_ = 0;
-    claim_cap_ = (adaptive_tier_ || s_.claims_per_row <= 0) ? (int) kMaxPending : s_.claims_per_row * std::max(n_tokens, 1);
+    const int row_cap = s_.claims_per_row > 0 ? s_.claims_per_row * std::max(n_tokens, 1) : (int) kMaxPending;
+    claim_cap_ = adaptive_tier_ ? std::max((int) kMaxPending, row_cap) : row_cap;
     if (adaptive_tier_) {
         if (step_unique_sum_ > 0) {
             avg_inc_ = 0.8f * avg_inc_ + 0.2f * ((float) step_rows_sum_ / (float) std::max<int64_t>(1, step_unique_sum_));
@@ -191,6 +192,14 @@ void ExpertTier::forget_use() {
     std::fill(ema_main_.begin(), ema_main_.end(), 0.0f);
     std::fill(ema_peer_.begin(), ema_peer_.end(), 0.0f);
     std::fill(ema_obs_.begin(), ema_obs_.end(), 0u);
+    if (adaptive_tier_) {
+        std::fill(freq_.begin(), freq_.end(), 0.0f);
+        std::fill(promo_eval_step_.begin(), promo_eval_step_.end(), (uint8_t) 0);
+        avg_inc_ = 1.0f;
+        hit_ema_ = 0.5f;
+        step_rows_sum_ = 0;
+        step_unique_sum_ = 0;
+    }
 }
 
 bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err, const int* counts) {
