@@ -101,6 +101,7 @@ struct Model {
 
 }  // namespace
 #include "expert_tier_spill.hpp"
+#include "expert_tier_test_adaptive_spill.inc"
 int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) {
@@ -991,6 +992,7 @@ int main() {
             platform::close_fd(v8_fd);
         }
     }
+    check_adaptive_spill_race(path, fd, data, blob);
     platform::close_fd(fd);
     std::printf("expert_tier_test: %s\n", g_fail ? "FAILED" : "ok");
     return g_fail ? 1 : 0;

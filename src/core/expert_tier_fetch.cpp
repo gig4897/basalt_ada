@@ -516,7 +516,8 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         --cpu_;
         ++fetched_;
     }
-    if (adaptive_tier_ && (spilling || defer_home_promo)) promote_adaptive(layer, lk);
+    if (adaptive_tier_ && (spilling || defer_home_promo) && (visit_reads_ || direct_vram_ssd_ || !reads_.busy()))
+        promote_adaptive(layer, lk);
     fetch_scratch_used_ = scratch_off > 0;
     if (started) {
         cudaEventRecord(fetch_ev_, fetch_stream_);
